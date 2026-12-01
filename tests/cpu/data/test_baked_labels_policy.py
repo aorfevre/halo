@@ -2,6 +2,7 @@
 """Baked-labels correctness across the offline/runtime seam: the flattening mask finds spans in input_ids, and the
 offline bake uses the collator span policy, so preprocessed and runtime training compute the same loss."""
 
+import random
 from unittest.mock import MagicMock
 
 import pytest
@@ -9,6 +10,7 @@ import torch
 
 from halo.data.collators.packing import DataCollatorWithFlatteningAndCompletionMask
 from halo.data.completion_spans import (
+    PACKED_SPAN_POLICY,
     PADDED_SPAN_POLICY,
     build_training_labels,
     mask_batch_to_completion_spans,
@@ -160,6 +162,49 @@ def test_runtime_label_builder_matches_offline_bake_with_extras(input_ids):
     )
     assert runtime == baked, f"runtime {runtime} != offline {baked}"
     assert IMAGE_TOK not in runtime, f"image token trained as a target: {runtime}"
+
+
+def _random_turns(rng: random.Random) -> list[int]:
+    """Prompt and completion turns from a small vocabulary, some with a missing or doubled terminator."""
+    ids = []
+    for _ in range(rng.randint(0, 4)):
+        ids += [rng.choice([20, 21, IMAGE_TOK, EOS]) for _ in range(rng.randint(0, 3))]
+        ids += TEMPLATE_IDS[: rng.choice([1, 2, 2, 2])]
+        ids += [rng.choice([30, 31, IMAGE_TOK, RESP_1]) for _ in range(rng.randint(0, 4))]
+        ids += [EOS] * rng.choice([0, 1, 1, 2])
+    return ids
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+@pytest.mark.parametrize("span_policy", [PADDED_SPAN_POLICY, PACKED_SPAN_POLICY])
+@pytest.mark.parametrize("extra_ignore_token_ids", [(), (IMAGE_TOK,)])
+def test_offline_baked_labels_match_the_tensor_rule_on_random_rows(span_policy, extra_ignore_token_ids):
+    """The bake labels an unpadded row on its list exactly as :func:`mask_batch_to_completion_spans` labels it as a
+    one-row tensor batch, empty rows, unmatched markers and unclosed spans included."""
+    rng = random.Random(0)
+    for _ in range(500):
+        input_ids = _random_turns(rng)
+        baked = _completion_only_labels(
+            input_ids,
+            make_tokenizer(),
+            assistant_template="<resp>",
+            response_token_ids=TEMPLATE_IDS,
+            eos_token_ids=frozenset({EOS}),
+            extra_ignore_token_ids=extra_ignore_token_ids,
+            span_policy=span_policy,
+        )
+        ids = torch.tensor([input_ids], dtype=torch.long)
+        expected = mask_batch_to_completion_spans(
+            {"input_ids": ids, "labels": ids.clone()},
+            TEMPLATE_IDS,
+            frozenset({EOS}),
+            train_on_last_assistant_only=False,
+            response_prompt_template="<resp>",
+            tokenizer=make_tokenizer(),
+            span_policy=span_policy,
+            extra_ignore_token_ids=extra_ignore_token_ids,
+        )["labels"][0].tolist()
+        assert baked == expected, f"{input_ids}: baked {baked} != tensor rule {expected}"
 
 
 if __name__ == "__main__":

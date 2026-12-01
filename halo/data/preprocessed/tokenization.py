@@ -16,12 +16,14 @@ from halo.data.completion_spans import (
     PACKED_SPAN_POLICY,
     PADDED_SPAN_POLICY,
     SpanBounds,
+    build_span_labels,
     build_training_labels,
-    mask_batch_to_completion_spans,
     resolve_span_bounds,
+    resolve_spans_or_warn,
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
 from halo.data.pipeline.coordinated_map import (
+    coordinated_column_map,
     coordinated_filter_rejected_rows,
     coordinated_map,
     resolve_map_num_proc,
@@ -76,21 +78,26 @@ def _completion_only_labels(
     span_bounds: SpanBounds | None = None,
 ) -> list[int]:
     """By the span rule every runtime collator labels through, so a baked row masks exactly like an untouched one;
-    ``span_policy`` is that collator's, ``extra_ignore_token_ids`` (image tokens) are masked on top."""
-    ids = torch.tensor(input_ids, dtype=torch.long).unsqueeze(0)
-    batch = {"input_ids": ids, "labels": ids.clone()}
-    batch = mask_batch_to_completion_spans(
-        batch,
+    ``span_policy`` is that collator's, ``extra_ignore_token_ids`` (image tokens) are masked on top. The row is
+    unpadded, so :func:`mask_batch_to_completion_spans`' rule runs on the list itself, with no tensor per row."""
+    if not input_ids:
+        return []
+    spans = resolve_spans_or_warn(
+        input_ids,
         response_token_ids,
         eos_token_ids,
         train_on_last_assistant_only=False,
+        span_policy=span_policy,
         response_prompt_template=assistant_template,
         tokenizer=tokenizer,
-        span_policy=span_policy,
-        extra_ignore_token_ids=extra_ignore_token_ids,
+        row_label="example 0",
         span_bounds=span_bounds,
     )
-    return batch["labels"][0].tolist()
+    labels = build_span_labels(input_ids, input_ids, spans)
+    if extra_ignore_token_ids:
+        ignored = frozenset(extra_ignore_token_ids)
+        labels = [LABEL_IGNORE_INDEX if label in ignored else label for label in labels]
+    return labels
 
 
 def resolve_label_eos_token_ids(config: PreprocessingConfig, tokenizer: PreTrainedTokenizer) -> frozenset[int]:
@@ -189,21 +196,26 @@ def _bake_labels(
     response_token_ids = tokenize_response_template(marker, tokenizer)
     span_bounds = resolve_span_bounds(tokenizer, marker, eos_token_ids)
     span_policy = PACKED_SPAN_POLICY if config.pack_sequences else PADDED_SPAN_POLICY
-    return coordinated_map(
+    # Reads input_ids alone: a per-row map copies every column into Python and back.
+    return coordinated_column_map(
         tokenized,
-        lambda x: {
-            "labels": _completion_only_labels(
-                x["input_ids"],
-                tokenizer,
-                marker,
-                response_token_ids,
-                eos_token_ids=eos_token_ids,
-                span_bounds=span_bounds,
-                span_policy=span_policy,
-            )
+        lambda input_ids: {
+            "labels": [
+                _completion_only_labels(
+                    row.tolist(),
+                    tokenizer,
+                    marker,
+                    response_token_ids,
+                    eos_token_ids=eos_token_ids,
+                    span_bounds=span_bounds,
+                    span_policy=span_policy,
+                )
+                for row in input_ids
+            ]
         },
         desc=f"masking completions in {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
+        input_columns=["input_ids"],
         features=Features({**tokenized.features, "labels": tokenized.features["input_ids"]}),
         # Two artifacts of one corpus can differ by the span policy alone.
         cache_key_extras={

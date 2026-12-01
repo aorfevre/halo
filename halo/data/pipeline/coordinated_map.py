@@ -259,31 +259,69 @@ def coordinated_filter(
     return _cached_map_or_filter("filter", dataset, filter_fn, desc, num_proc, filter_kwargs)
 
 
+def _in_format(format_type: str, operation: Callable, dataset: Dataset | DatasetDict, fn: Callable, **kwargs):
+    """``operation`` (a coordinated map or filter) run on ``dataset`` read in ``format_type``, the result handed back in
+    the input's format. ``datasets`` reads a batch into NumPy or Arrow without the per-value Python copy its default
+    format makes, which costs more than most row functions."""
+    splits = list(dataset.values()) if isinstance(dataset, DatasetDict) else [dataset]
+    # ``format`` reports every column when none was selected; only a real selection is carried over.
+    formats = [
+        {**split.format, "columns": None if split.format["columns"] == split.column_names else split.format["columns"]}
+        for split in splits
+    ]
+    if any(fmt != formats[0] for fmt in formats[1:]):
+        raise ValueError(f"Splits carry different formats {formats}; set one format on every split.")
+    result = operation(dataset.with_format(format_type), fn, **kwargs)
+    source = formats[0] if formats else {"type": None, "columns": None}
+    return result.with_format(
+        source["type"],
+        columns=source["columns"],
+        output_all_columns=source.get("output_all_columns", False),
+        **source.get("format_kwargs", {}),
+    )
+
+
 def coordinated_filter_rejected_rows(
     dataset: Dataset | DatasetDict,
     filter_field: str = "input_ids",
     desc: str | None = None,
     num_proc: int = DATASET_NUM_PROC,
 ) -> Dataset | DatasetDict:
-    """COLLECTIVE: :func:`coordinated_filter` keeping the rows :func:`is_valid_batch` accepts, read as Arrow batches.
-    The output keeps the input's format."""
-    splits = dataset.values() if isinstance(dataset, DatasetDict) else [dataset]
-    formats = {split.format["type"] for split in splits}
-    if len(formats) > 1:
-        raise ValueError(f"Splits carry different formats {sorted(map(str, formats))}; set one format on every split.")
-    filtered = coordinated_filter(
-        dataset.with_format("arrow"),
+    """COLLECTIVE: :func:`coordinated_filter` keeping the rows :func:`is_valid_batch` accepts, read as Arrow batches,
+    which are not copied into Python lists. The output keeps the input's format."""
+    return _in_format(
+        "arrow",
+        coordinated_filter,
+        dataset,
         functools.partial(is_valid_batch, filter_field=filter_field),
         desc=desc,
         num_proc=num_proc,
         batched=True,
     )
-    source_format = next(iter(splits)).format if splits else {"type": None}
-    return filtered.with_format(
-        source_format["type"],
-        columns=source_format.get("columns"),
-        output_all_columns=source_format.get("output_all_columns", False),
-        **source_format.get("format_kwargs", {}),
+
+
+def coordinated_column_map(
+    dataset: Dataset | DatasetDict,
+    map_fn: Callable,
+    input_columns: list[str],
+    desc: str | None = None,
+    num_proc: int = DATASET_NUM_PROC,
+    cache_key_extras: dict | None = None,
+    **map_kwargs,
+) -> Dataset | DatasetDict:
+    """COLLECTIVE: a batched :func:`coordinated_map` handing ``map_fn`` the ``input_columns`` as NumPy arrays, one per
+    row of a list column. Unread columns are carried over as Arrow, and the output keeps the input's format."""
+    return _in_format(
+        "numpy",
+        coordinated_map,
+        dataset,
+        map_fn,
+        desc=desc,
+        num_proc=num_proc,
+        cache_key_extras=cache_key_extras,
+        batched=True,
+        input_columns=input_columns,
+        **map_kwargs,
     )
 
 

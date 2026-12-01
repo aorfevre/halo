@@ -8,7 +8,11 @@ import pytest
 from datasets import Dataset
 
 from halo.configs.grpo_online import OnlineGRPOScriptArguments
-from halo.data.pipeline.coordinated_map import coordinated_filter_rejected_rows, coordinated_map_and_filter
+from halo.data.pipeline.coordinated_map import (
+    coordinated_column_map,
+    coordinated_filter_rejected_rows,
+    coordinated_map_and_filter,
+)
 from halo.data.pipeline.rejected_rows import (
     blank_conversation,
     build_rejection_row,
@@ -149,6 +153,34 @@ def test_coordinated_filter_rejected_rows_keeps_rows_and_format(num_proc):
     expected = [row for row in _TOKEN_ROWS * 3 if is_valid_example(row)]
     assert filtered.format["type"] == "numpy"
     assert filtered.with_format(None).to_list() == expected
+
+
+def test_coordinated_filter_rejected_rows_keeps_a_column_selection():
+    """A column selection set on the input carries over; with none set, a column added later stays visible."""
+    ds = Dataset.from_list(_TOKEN_ROWS)
+    selected = coordinated_filter_rejected_rows(ds.with_format("numpy", columns=["input_ids"]), num_proc=1)
+    assert selected.format["columns"] == ["input_ids"]
+    unselected = coordinated_filter_rejected_rows(ds, num_proc=1)
+    unselected = unselected.add_column("n", [0] * len(unselected))
+    assert unselected[0] == {"input_ids": [1, 2], "attention_mask": [1, 1], "n": 0}
+
+
+@pytest.mark.parametrize("num_proc", [1, 2])
+def test_coordinated_column_map_keeps_unread_columns_and_the_format(num_proc):
+    """The map reads its input column as NumPy rows, ragged and empty ones included; every other column survives
+    unchanged, and the result keeps the input's format and column selection."""
+    ds = Dataset.from_list(_TOKEN_ROWS[:4] * 3)
+
+    def doubled(input_ids):
+        return {"doubled": [[2 * v for v in row.tolist()] for row in input_ids]}
+
+    mapped = coordinated_column_map(ds, doubled, input_columns=["input_ids"], num_proc=num_proc)
+    assert mapped.format["type"] is None
+    assert mapped.to_list() == [{**row, "doubled": [2 * v for v in row["input_ids"]]} for row in _TOKEN_ROWS[:4] * 3]
+    selected = coordinated_column_map(
+        ds.with_format("numpy", columns=["input_ids"]), doubled, input_columns=["input_ids"], num_proc=num_proc
+    )
+    assert selected.format["type"] == "numpy" and selected.format["columns"] == ["input_ids"]
 
 
 def test_is_valid_example_blank_string_and_conversation_sentinels():
