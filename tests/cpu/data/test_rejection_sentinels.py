@@ -8,8 +8,13 @@ import pytest
 from datasets import Dataset
 
 from halo.configs.grpo_online import OnlineGRPOScriptArguments
-from halo.data.pipeline.coordinated_map import coordinated_map_and_filter
-from halo.data.pipeline.rejected_rows import blank_conversation, build_rejection_row, is_valid_example
+from halo.data.pipeline.coordinated_map import coordinated_filter_rejected_rows, coordinated_map_and_filter
+from halo.data.pipeline.rejected_rows import (
+    blank_conversation,
+    build_rejection_row,
+    is_valid_batch,
+    is_valid_example,
+)
 from halo.data.pipeline.text_rows import build_chat_row_processor
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset, tokenize_vlm_dataset
@@ -101,6 +106,49 @@ def test_is_valid_example_predicate():
     # Non-sequence filter fields (prompt-style maps) are judged by content alone.
     assert is_valid_example({"prompt": "hello", "answer": "42"}, filter_field="prompt")
     assert not is_valid_example({"prompt": None, "answer": None}, filter_field="prompt")
+
+
+# Every branch of is_valid_example on token rows: real, padded, empty, null, all-zero, empty and null masks.
+_TOKEN_ROWS = [
+    {"input_ids": [1, 2], "attention_mask": [1, 1]},
+    {"input_ids": [0], "attention_mask": [0]},
+    {"input_ids": [1, 2, 0], "attention_mask": [1, 1, 0]},
+    {"input_ids": [], "attention_mask": []},
+    {"input_ids": None, "attention_mask": None},
+    {"input_ids": [5], "attention_mask": None},
+    {"input_ids": [5, 6], "attention_mask": [0, 0]},
+    {"input_ids": [7], "attention_mask": []},
+    {"input_ids": [8, 9, 10], "attention_mask": [0, 0, 1]},
+]
+
+
+@pytest.mark.parametrize("id_type", [pa.int32(), pa.int64(), pa.uint32()])
+def test_is_valid_batch_matches_the_row_predicate(id_type):
+    """The Arrow path decides every row as the row predicate does, on a sliced batch too, whose lists start at an
+    offset into their buffers."""
+    schema = pa.schema([("input_ids", pa.list_(id_type)), ("attention_mask", pa.list_(pa.int8()))])
+    table = pa.Table.from_pylist(_TOKEN_ROWS, schema=schema)
+    assert is_valid_batch(table) == [is_valid_example(row) for row in _TOKEN_ROWS]
+    assert is_valid_batch(table.slice(3, 5)) == [is_valid_example(row) for row in _TOKEN_ROWS[3:8]]
+    no_mask = table.drop_columns(["attention_mask"])
+    assert is_valid_batch(no_mask) == [is_valid_example(row) for row in no_mask.to_pylist()]
+
+
+def test_is_valid_batch_falls_back_for_other_fields():
+    """A text or conversation field, or a missing one, gets the row predicate's verdict."""
+    rows = [{"prompt": "hi"}, {"prompt": " "}, {"prompt": None}]
+    assert is_valid_batch(pa.Table.from_pylist(rows), filter_field="prompt") == [True, False, False]
+    assert is_valid_batch(pa.Table.from_pylist(rows), filter_field="input_ids") == [False, False, False]
+
+
+@pytest.mark.parametrize("num_proc", [1, 2])
+def test_coordinated_filter_rejected_rows_keeps_rows_and_format(num_proc):
+    """The kept rows are the row predicate's, in order, and the result keeps the input's format."""
+    ds = Dataset.from_list(_TOKEN_ROWS * 3).with_format("numpy")
+    filtered = coordinated_filter_rejected_rows(ds, num_proc=num_proc)
+    expected = [row for row in _TOKEN_ROWS * 3 if is_valid_example(row)]
+    assert filtered.format["type"] == "numpy"
+    assert filtered.with_format(None).to_list() == expected
 
 
 def test_is_valid_example_blank_string_and_conversation_sentinels():

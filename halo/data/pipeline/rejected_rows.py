@@ -3,6 +3,9 @@
 import logging
 from typing import Any
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict
 
 from halo.runtime.ranks import is_local_main_process
@@ -61,6 +64,32 @@ def is_valid_example(row: dict[str, Any], filter_field: str = "input_ids") -> bo
         return False
     mask = row.get("attention_mask")
     return mask is None or any(mask)
+
+
+def _is_token_list(column: pa.ChunkedArray) -> bool:
+    return (pa.types.is_list(column.type) or pa.types.is_large_list(column.type)) and pa.types.is_integer(
+        column.type.value_type
+    )
+
+
+def _has_nonzero_value(lists: pa.Array) -> np.ndarray:
+    """Per row of a list array, whether any value is nonzero: an empty or null list holds none."""
+    nonzero = pc.fill_null(pc.not_equal(pc.list_flatten(lists), 0), False).to_numpy(zero_copy_only=False)
+    parents = pc.list_parent_indices(lists).to_numpy(zero_copy_only=False)
+    return np.bincount(parents, weights=nonzero, minlength=len(lists)) > 0
+
+
+def is_valid_batch(batch: pa.Table, filter_field: str = "input_ids") -> list[bool]:
+    """:func:`is_valid_example` over an Arrow batch. A token-id ``filter_field`` is decided on list lengths and mask
+    values, so no row is copied into Python lists, which costs more than tokenizing the row."""
+    if filter_field not in batch.column_names or not _is_token_list(batch.column(filter_field)):
+        return [is_valid_example(row, filter_field) for row in batch.to_pylist()]
+    lengths = pc.list_value_length(batch.column(filter_field).combine_chunks())
+    valid = pc.fill_null(pc.greater(lengths, 0), False).to_numpy(zero_copy_only=False)
+    if "attention_mask" in batch.column_names:
+        mask = batch.column("attention_mask").combine_chunks()
+        valid &= _has_nonzero_value(mask) | mask.is_null().to_numpy(zero_copy_only=False)
+    return valid.tolist()
 
 
 def dataset_total_size(dataset: Dataset | DatasetDict) -> int:

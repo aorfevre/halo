@@ -27,7 +27,7 @@ from halo.data.pipeline.map_cache_key import (
     stamp_cache_key,
     transform_cache_name,
 )
-from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
+from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_batch, report_rejected_rows
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
 from halo.hardware import available_cpu_count
@@ -259,6 +259,34 @@ def coordinated_filter(
     return _cached_map_or_filter("filter", dataset, filter_fn, desc, num_proc, filter_kwargs)
 
 
+def coordinated_filter_rejected_rows(
+    dataset: Dataset | DatasetDict,
+    filter_field: str = "input_ids",
+    desc: str | None = None,
+    num_proc: int = DATASET_NUM_PROC,
+) -> Dataset | DatasetDict:
+    """COLLECTIVE: :func:`coordinated_filter` keeping the rows :func:`is_valid_batch` accepts, read as Arrow batches.
+    The output keeps the input's format."""
+    splits = dataset.values() if isinstance(dataset, DatasetDict) else [dataset]
+    formats = {split.format["type"] for split in splits}
+    if len(formats) > 1:
+        raise ValueError(f"Splits carry different formats {sorted(map(str, formats))}; set one format on every split.")
+    filtered = coordinated_filter(
+        dataset.with_format("arrow"),
+        functools.partial(is_valid_batch, filter_field=filter_field),
+        desc=desc,
+        num_proc=num_proc,
+        batched=True,
+    )
+    source_format = next(iter(splits)).format if splits else {"type": None}
+    return filtered.with_format(
+        source_format["type"],
+        columns=source_format.get("columns"),
+        output_all_columns=source_format.get("output_all_columns", False),
+        **source_format.get("format_kwargs", {}),
+    )
+
+
 def _run_or_record(work: Callable[[], Any], label: str) -> tuple[Any, BaseException | None]:
     """``(result, failure)``, any ``BaseException`` recorded: a rank-local raise would strand the peers in the join
     that follows, which raises it on every rank."""
@@ -412,11 +440,8 @@ def coordinated_map_and_filter(
         cache_key_extras=cache_key_extras,
     )
 
-    filtered = coordinated_filter(
-        processed,
-        functools.partial(is_valid_example, filter_field=filter_field),
-        desc=f"filtering rejected {filter_field}",
-        num_proc=num_proc,
+    filtered = coordinated_filter_rejected_rows(
+        processed, filter_field=filter_field, desc=f"filtering rejected {filter_field}", num_proc=num_proc
     )
 
     report_rejected_rows(original_size, dataset_total_size(filtered), f"processing (checked via {filter_field})")
