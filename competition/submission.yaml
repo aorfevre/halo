@@ -31,10 +31,17 @@ track: "opt-hf"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Offline SFT bake drops rejected rows and masks completions without per-row Python copies"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: >-
+  prepare-dataset (and the same bake at SFT startup) spent as long after tokenizing as on it: the rejected-row
+  filter and the completion-label map ran per row, so datasets copied every column of every row from Arrow into
+  Python lists, and the label map built a torch tensor per row. The filter now decides on Arrow batches with
+  pyarrow.compute (list lengths and mask values), and the label map reads only input_ids as NumPy in a batched map,
+  applying the collator's span rule to the list itself. Changed: halo/data/pipeline/rejected_rows.py,
+  halo/data/pipeline/coordinated_map.py, halo/data/preprocessed/tokenization.py (+138/-33). Output is byte-identical
+  to the base commit (only metadata created_at differs). Full UltraChat 200K bake: 110.2 s -> 82.0 s wall (1.34x).
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -52,11 +59,11 @@ base_commit: "bfb90aa288c87fdb53ff863fb2b2668e7e6142dd"
 # uv.lock is not installed), so download only public models and data and turn logging off (--report_to=none).
 # Files can lose their executable bit on the way: call scripts through an interpreter (bash run.sh).
 run:
-  command: ""       # ONE command that reproduces your result
+  command: 'python scripts/before_training/prepare_dataset.py --input ''HuggingFaceH4/ultrachat_200k@train_sft'' --output /tmp/halo-bake --overwrite --model_name_or_path Qwen/Qwen3-0.6B --max_length 4096 --num_proc 8 --tokenizer_backend gigatoken --pack_sequences --mode chat --conversation_field messages --train_on_completions_only --assistant_message_template $''<|im_start|>assistant\n'''  # ONE command that reproduces your result
   config: ""        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  minutes: 2     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -65,18 +72,55 @@ run:
 # submission before we score it. Measure the base commit and your commit in the same job, with the same seed
 # and the same data.
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  metric: "prepare-dataset wall-clock time (lower is better)"        # what you measured, for example "tokens per second per GPU" or "task success"
+  unit: "seconds"
+  baseline: 110.23    # headline number WITHOUT your change (base commit, or the base model)
+  value: 81.99       # the same WITH it
+  repeats: 3     # how many times you measured each side. At least 3.
+  seed: 0
+  conditions: >-
+    Exact run.command, medians of 3 runs per side alternating base/ours, cold datasets cache, Hub download warmed
+    beforehand. Google Cloud c2d-standard-16 (16 vCPU AMD EPYC, no GPU) inside
+    public.ecr.aws/whitecircle/halo:hopper-1.3.0. UltraChat 200K full train_sft (207,865 conversations, 60,722 packed rows), Qwen3-0.6B tokenizer, gigatoken
+    backend, max_length 4096, packed, completion-only labels, num_proc 8. The change is CPU-only: no GPU code runs.
+    seed is unused (the bake is deterministic). Every output compared byte-identical to the base output.    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  points:
+    - {label: "headline cmd, full UltraChat 200K, num_proc 8: bake stages s (Halo stage logs)", baseline: 93.18, value: 64.83}
+    - {label: "headline cmd: filter stage s", baseline: 17.21, value: 0.81}
+    - {label: "headline cmd: completion-mask stage s", baseline: 38.53, value: 24.93}
+    - {label: "headline cmd: tokenize stage s (code unchanged)", baseline: 25.02, value: 25.1}
+    - {label: "headline cmd: pack stage s (code unchanged; slower)", baseline: 12.39, value: 13.99}
+    - {label: "same cmd on train_sft[:20000] (5 repeats): wall s", baseline: 31.16, value: 28.16}
+    - {label: "same cmd on train_sft[:20000]: bake stages s", baseline: 14.62, value: 11.94}
+    - {label: "same cmd on train_sft[:20000]: filter stage s", baseline: 2.1, value: 0.42}
+    - {label: "same cmd on train_sft[:20000]: completion-mask stage s", baseline: 5.91, value: 4.43}
+    - {label: "same cmd on train_sft[:20000]: tokenize stage s (code unchanged; slower)", baseline: 5.3, value: 5.74}
+    - {label: "same cmd on train_sft[:20000]: pack stage s (code unchanged)", baseline: 1.34, value: 1.35}
+    - {label: "chat 20k, gigatoken, num_proc 1: wall s", baseline: 62.04, value: 37.02}
+    - {label: "chat 20k, gigatoken, num_proc 1: bake stages s", baseline: 46.64, value: 21.67}
+    - {label: "chat 20k, gigatoken, num_proc 1, unpacked: wall s", baseline: 60.29, value: 34.95}
+    - {label: "chat 20k, gigatoken, num_proc 1, unpacked: bake stages s", baseline: 45.63, value: 20.03}
+    - {label: "chat 20k, hf tokenizer, num_proc 1: wall s", baseline: 102.64, value: 77.71}
+    - {label: "chat 20k, hf tokenizer, num_proc 1: bake stages s", baseline: 88.36, value: 63.42}
+    - {label: "chat 20k, gigatoken, num_proc 8: wall s", baseline: 29.64, value: 26.62}
+    - {label: "chat 20k, gigatoken, num_proc 8: bake stages s", baseline: 14.43, value: 11.36}
+    - {label: "chat 20k, gigatoken, num_proc 14 (Halo default on 16 vCPU): wall s", baseline: 30.16, value: 27.37}
+    - {label: "chat 20k, gigatoken, num_proc 14: bake stages s", baseline: 14.93, value: 12.07}
+    - {label: "FineWeb text 20k, gigatoken, num_proc 1: wall s", baseline: 25.9, value: 18.64}
+    - {label: "FineWeb text 20k, gigatoken, num_proc 1: bake stages s", baseline: 12.58, value: 5.3}
+    - {label: "FineWeb text 20k, hf tokenizer, num_proc 1: wall s", baseline: 50.29, value: 43.32}
+    - {label: "FineWeb text 20k, hf tokenizer, num_proc 1: bake stages s", baseline: 37.5, value: 30.35}
+    - {label: "FineWeb text 20k, gigatoken, num_proc 8: wall s", baseline: 19.85, value: 18.85}
+    - {label: "FineWeb text 20k, gigatoken, num_proc 8: bake stages s", baseline: 6.29, value: 5.26}
+    - {label: "FineWeb text 20k, gigatoken, num_proc 14: wall s", baseline: 20.94, value: 19.91}
+    - {label: "FineWeb text 20k, gigatoken, num_proc 14: bake stages s", baseline: 7.36, value: 6.38}
+    - {label: "SFT startup data prep, chat 20k, hf tokenizer, num_proc 1: s", baseline: 69.52, value: 56.75}
+    - {label: "SFT startup data prep, chat 20k, hf tokenizer, num_proc 8: s", baseline: 15.04, value: 13.36}
+    - {label: "SFT startup data prep, chat 20k, hf tokenizer, num_proc 14: s", baseline: 14.83, value: 13.19}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -88,9 +132,9 @@ optimization:
   category: "data-processing"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "HuggingFaceH4/ultrachat_200k (headline); HuggingFaceFW/fineweb (points)"
+  subset: "full train_sft (headline) and train_sft[:20000]; fineweb sample-10BT first 20000 rows"
+  dataset_reason: "The completion-mask pass, half of the gain, runs only on chat data, so the headline is a chat dataset. FineWeb text points are reported too; FineWeb is not the headline because its Hub config cannot be sliced without downloading sample-10BT, which the 30-minute rerun cannot afford."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -151,10 +195,10 @@ writeup: ""         # public address of your writeup, for example on your own si
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+artifacts: ["competition/results/", "competition/WRITEUP.md"]       # paths with logs, traces or profiles
+agents: [{name: "Claude Code", model: "claude-opus-5-5"}]          # coding agents used: - {name: "Claude Code", model: "..."}
+notes: "Measured on CPU: the change touches only the CPU dataset bake. run.hardware is left empty because it accepts only GPU types; we asked halo@whitecircle.ai which value a CPU-only change should use. Run the command in bash (it uses $'...'). Harness and every raw run: competition/results/."           # free form: anything else the judges should know
+limitations: "Speeds up the offline bake and the same bake at SFT startup, not GPU steps. With many processes the gain shrinks (1.15-1.27x on the stages) because tokenizing, unchanged, and per-pass pool overhead dominate. VLM bakes share the code and the fuzz test but were not benchmarked."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. Every value under `extra` is a quoted string.
 extra: {model: "Qwen/Qwen3-0.6B"}  # for example {model: "openai/gpt-oss-20b", warmup_steps: "200"}
